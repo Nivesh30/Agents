@@ -1,0 +1,146 @@
+name: 🤖 Orchestrator — Autonomous Agent Loop
+
+on:
+  # Run every 2 hours around the clock
+  schedule:
+    - cron: '0 */2 * * *'
+
+  # Allow manual trigger with optional parameters
+  workflow_dispatch:
+    inputs:
+      max_agents:
+        description: 'Maximum number of agents to dispatch this cycle'
+        required: false
+        default: '5'
+        type: string
+      dry_run:
+        description: 'Dry run — plan but do not dispatch agents'
+        required: false
+        default: false
+        type: boolean
+      priority_filter:
+        description: 'Only dispatch for this priority label (leave empty for all)'
+        required: false
+        default: ''
+        type: string
+
+  # Also trigger when a new issue is labeled "ready"
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+  pull-requests: write
+  contents: read
+
+jobs:
+  orchestrate:
+    name: Run Orchestrator
+    runs-on: ubuntu-latest
+    # Only run on label events if the label added was "ready"
+    if: >
+      github.event_name != 'issues' ||
+      github.event.label.name == 'ready'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log trigger info
+        run: |
+          echo "## Orchestrator Triggered" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Trigger**: ${{ github.event_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Time**: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Max agents**: ${{ inputs.max_agents || '5' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Dry run**: ${{ inputs.dry_run || 'false' }}" >> $GITHUB_STEP_SUMMARY
+
+      - name: Scan backlog and dispatch agents
+        uses: github/copilot-coding-agent@v1
+        with:
+          prompt: |
+            You are the Master Orchestrator for this repository.
+
+            ## Your Task
+            Scan the GitHub issue backlog and dispatch async coding agents for the highest-priority unassigned issues.
+
+            ## Parameters
+            - Max agents to dispatch this cycle: ${{ inputs.max_agents || '5' }}
+            - Dry run (plan only, no dispatch): ${{ inputs.dry_run || 'false' }}
+            - Priority filter: "${{ inputs.priority_filter || 'all' }}"
+            - Trigger: ${{ github.event_name }}${{ github.event_name == 'issues' && format(' (issue #{0} labeled "{1}")', github.event.issue.number, github.event.label.name) || '' }}
+
+            ## Instructions
+
+            1. Search for open issues with label `ready` that are NOT labeled `agent:dispatched`, `agent:in-review`, or `needs-human`
+            2. Sort by priority: `priority:critical` > `priority:high` > `priority:medium` > `priority:low`
+            3. For each issue (up to the max), dispatch a `copilotCodingAgent` with a detailed prompt tailored to the issue content
+            4. After dispatch, add label `agent:dispatched` to the issue and comment with the dispatch details
+            5. Also check for any open PRs awaiting review (no review comments in 4+ hours) and dispatch a Code Reviewer agent for each
+
+            ## Dispatch Prompt Template
+            For each issue, craft a prompt that includes:
+            - Clear role (Backend/Frontend/Bug Fixer based on issue type and labels)
+            - Full issue context (title, body, acceptance criteria)
+            - In-scope files (infer from the issue content and codebase structure)
+            - Explicit instruction to create a PR when done, referencing the issue
+            - Instruction to label issue `agent:in-review` after opening PR
+
+            ## After Dispatching
+            Post a summary comment on the issue for each dispatch, and write a workflow step summary with:
+            - Issues dispatched this cycle
+            - Issues skipped (and why)
+            - PRs sent for review
+            - Any issues flagged for human attention
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Review open PRs that have been waiting too long
+  review-stale-prs:
+    name: Review Stale PRs
+    runs-on: ubuntu-latest
+    needs: orchestrate
+    if: github.event_name == 'schedule'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Review PRs awaiting review
+        uses: github/copilot-coding-agent@v1
+        with:
+          prompt: |
+            You are the Code Reviewer agent.
+
+            Search for open PRs in this repository that:
+            1. Have been open for more than 4 hours
+            2. Have no review submitted yet
+            3. Are labeled `agent:dispatched` or are from the `copilot/` branch prefix
+
+            For each such PR:
+            1. Read the PR diff and the linked issue
+            2. Review according to the Code Reviewer checklist (correctness, security, performance, tests, maintainability)
+            3. Either approve (if passing all checks) or request changes (with specific, actionable feedback)
+
+            Keep reviews constructive and specific. Always explain the "why" behind requested changes.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Nightly deep clean: stale issues, stale branches, dead PRs
+  nightly-cleanup:
+    name: Nightly Cleanup
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' && contains('0 2 * * *', github.event.schedule)
+
+    steps:
+      - name: Cleanup stale agent work
+        uses: github/copilot-coding-agent@v1
+        with:
+          prompt: |
+            You are performing the nightly cleanup for this repository.
+
+            Tasks:
+            1. Find issues labeled `agent:dispatched` for more than 24 hours with no corresponding PR — remove the label and add `ready` so they can be re-dispatched
+            2. Find PRs that have been open for more than 7 days with no activity — post a comment asking if they should be closed or rebased
+            3. Find issues labeled `needs-human` that have been untouched for 3+ days — post a reminder comment tagging the repository owner
+
+            Be conservative — when in doubt, comment rather than close/delete.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
